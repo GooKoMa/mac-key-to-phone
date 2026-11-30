@@ -1,0 +1,350 @@
+import CoreBluetooth
+import Foundation
+
+/// 맥을 BLE(HID over GATT) 키보드로 보이게 하는 부분.
+///
+/// 주의: CoreBluetooth는 16비트 짧은 UUID("1812" 등)로 HID 서비스를 등록하면 거부한다.
+/// 같은 UUID를 128비트 전체 형식으로 쓰면 등록된다. 광고(advertising)에만 짧은 형식을 쓴다.
+final class BLEKeyboard: NSObject {
+    // MARK: UUID (Bluetooth SIG 기본 UUID 형식)
+
+    private static func sig(_ short: String) -> CBUUID {
+        CBUUID(string: "0000\(short)-0000-1000-8000-00805F9B34FB")
+    }
+
+    private enum UUIDs {
+        static let hidService = BLEKeyboard.sig("1812")
+        static let hidServiceAdvertised = CBUUID(string: "1812")
+        static let deviceInfoService = BLEKeyboard.sig("180A")
+
+        static let protocolMode = BLEKeyboard.sig("2A4E")
+        static let report = BLEKeyboard.sig("2A4D")
+        static let reportMap = BLEKeyboard.sig("2A4B")
+        static let hidInformation = BLEKeyboard.sig("2A4A")
+        static let hidControlPoint = BLEKeyboard.sig("2A4C")
+        static let bootKeyboardInput = BLEKeyboard.sig("2A22")
+        static let bootKeyboardOutput = BLEKeyboard.sig("2A32")
+
+        static let reportReference = BLEKeyboard.sig("2908")
+
+        static let manufacturerName = BLEKeyboard.sig("2A29")
+        static let modelNumber = BLEKeyboard.sig("2A24")
+        static let pnpID = BLEKeyboard.sig("2A50")
+    }
+
+    // MARK: HID 값
+
+    static let reportID: UInt8 = 1
+
+    /// 표준 키보드 리포트: [수식키, 예약, 키1..키6] = 8바이트, LED 출력 1바이트.
+    /// 키 사용 코드 범위를 0x00–0xFF로 열어 LANG1(한/영, 0x90) 같은 키도 보낼 수 있게 했다.
+    private static let reportMap = Data([
+        0x05, 0x01,       // Usage Page (Generic Desktop)
+        0x09, 0x06,       // Usage (Keyboard)
+        0xA1, 0x01,       // Collection (Application)
+        0x85, reportID,   //   Report ID (1)
+        0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
+        0x19, 0xE0,       //   Usage Minimum (Left Control)
+        0x29, 0xE7,       //   Usage Maximum (Right GUI)
+        0x15, 0x00,       //   Logical Minimum (0)
+        0x25, 0x01,       //   Logical Maximum (1)
+        0x75, 0x01,       //   Report Size (1)
+        0x95, 0x08,       //   Report Count (8)
+        0x81, 0x02,       //   Input (Data, Variable, Absolute) — 수식키 8비트
+        0x95, 0x01,       //   Report Count (1)
+        0x75, 0x08,       //   Report Size (8)
+        0x81, 0x01,       //   Input (Constant) — 예약 바이트
+        0x95, 0x05,       //   Report Count (5)
+        0x75, 0x01,       //   Report Size (1)
+        0x05, 0x08,       //   Usage Page (LEDs)
+        0x19, 0x01,       //   Usage Minimum (Num Lock)
+        0x29, 0x05,       //   Usage Maximum (Kana)
+        0x91, 0x02,       //   Output (Data, Variable, Absolute) — LED 5비트
+        0x95, 0x01,       //   Report Count (1)
+        0x75, 0x03,       //   Report Size (3)
+        0x91, 0x01,       //   Output (Constant) — LED 패딩
+        0x95, 0x06,       //   Report Count (6)
+        0x75, 0x08,       //   Report Size (8)
+        0x15, 0x00,       //   Logical Minimum (0)
+        0x26, 0xFF, 0x00, //   Logical Maximum (255)
+        0x05, 0x07,       //   Usage Page (Keyboard/Keypad)
+        0x19, 0x00,       //   Usage Minimum (0)
+        0x2A, 0xFF, 0x00, //   Usage Maximum (255)
+        0x81, 0x00,       //   Input (Data, Array) — 동시에 눌린 키 최대 6개
+        0xC0,             // End Collection
+    ])
+
+    /// bcdHID 1.11, 국가 코드 0, 플래그 0x02(Normally Connectable)
+    private static let hidInformation = Data([0x11, 0x01, 0x00, 0x02])
+
+    /// PnP ID: 출처 0x02(USB VID), VID 0x1209(pid.codes 오픈소스용), PID 0x0001, 버전 0x0001 (리틀 엔디언)
+    private static let pnpID = Data([0x02, 0x09, 0x12, 0x01, 0x00, 0x01, 0x00])
+
+    static let emptyReport = Data(repeating: 0, count: 8)
+
+    // MARK: 상태
+
+    let advertisedName: String
+    var onStatusChange: (() -> Void)?
+
+    private(set) var bluetoothState: CBManagerState = .unknown
+    private(set) var isAdvertising = false
+    private(set) var lastError: String?
+    var isConnected: Bool { !subscribers.isEmpty }
+
+    private var manager: CBPeripheralManager?
+    private var inputReportChar: CBMutableCharacteristic?
+    private var bootInputChar: CBMutableCharacteristic?
+    private var servicesAdded = false
+
+    /// 구독 중인 호스트(아이폰). 키: central.identifier
+    private var subscribers: [UUID: CBCentral] = [:]
+    /// 전송 대기열. 키보드는 한 번이라도 빠지면 키가 눌린 채로 남을 수 있어서 버리지 않고 순서대로 보낸다.
+    private var queue: [Data] = []
+    private var lastReport = BLEKeyboard.emptyReport
+
+    init(advertisedName: String) {
+        self.advertisedName = advertisedName
+        super.init()
+    }
+
+    func start() {
+        guard manager == nil else { return }
+        Log.write("BLE: 블루투스 관리자 시작")
+        manager = CBPeripheralManager(delegate: self, queue: nil,
+                                      options: [CBPeripheralManagerOptionShowPowerAlertKey: true])
+    }
+
+    // MARK: 리포트 전송
+
+    /// modifiers: HID 수식 비트, keys: 눌린 키(최대 6개)
+    func send(modifiers: UInt8, keys: [UInt8]) {
+        var bytes: [UInt8] = [modifiers, 0, 0, 0, 0, 0, 0, 0]
+        for (i, k) in keys.prefix(6).enumerated() { bytes[2 + i] = k }
+        let data = Data(bytes)
+        guard data != lastReport else { return }
+        lastReport = data
+        enqueue(data)
+    }
+
+    func releaseAll() {
+        send(modifiers: 0, keys: [])
+    }
+
+    private func enqueue(_ data: Data) {
+        guard isConnected else { return }
+        queue.append(data)
+        drain()
+    }
+
+    private func drain() {
+        guard let manager, let reportChar = inputReportChar else { return }
+        while let next = queue.first {
+            let ok = manager.updateValue(next, for: reportChar, onSubscribedCentrals: nil)
+            if !ok { return } // peripheralManagerIsReady(toUpdateSubscribers:)에서 다시 시도
+            if let boot = bootInputChar {
+                _ = manager.updateValue(next, for: boot, onSubscribedCentrals: nil)
+            }
+            queue.removeFirst()
+        }
+    }
+
+    // MARK: GATT 구성
+
+    private func buildDeviceInfoService() -> CBMutableService {
+        let service = CBMutableService(type: UUIDs.deviceInfoService, primary: true)
+        service.characteristics = [
+            CBMutableCharacteristic(type: UUIDs.manufacturerName, properties: .read,
+                                    value: Data("Open Source".utf8), permissions: .readable),
+            CBMutableCharacteristic(type: UUIDs.modelNumber, properties: .read,
+                                    value: Data("MacKeyToPhone".utf8), permissions: .readable),
+            CBMutableCharacteristic(type: UUIDs.pnpID, properties: .read,
+                                    value: Self.pnpID, permissions: .readable),
+        ]
+        return service
+    }
+
+    private func buildHIDService() -> CBMutableService {
+        let service = CBMutableService(type: UUIDs.hidService, primary: true)
+
+        // HID 쪽 값은 모두 동적(value: nil)으로 두고 읽기 요청에 직접 답한다. 전부 암호화(페어링) 필수.
+        let protocolMode = CBMutableCharacteristic(
+            type: UUIDs.protocolMode, properties: [.read, .writeWithoutResponse], value: nil,
+            permissions: [.readEncryptionRequired, .writeEncryptionRequired])
+
+        let hidInfo = CBMutableCharacteristic(
+            type: UUIDs.hidInformation, properties: .read, value: nil,
+            permissions: .readEncryptionRequired)
+
+        let controlPoint = CBMutableCharacteristic(
+            type: UUIDs.hidControlPoint, properties: .writeWithoutResponse, value: nil,
+            permissions: .writeEncryptionRequired)
+
+        let reportMap = CBMutableCharacteristic(
+            type: UUIDs.reportMap, properties: .read, value: nil,
+            permissions: .readEncryptionRequired)
+
+        let input = CBMutableCharacteristic(
+            type: UUIDs.report, properties: [.read, .notifyEncryptionRequired], value: nil,
+            permissions: .readEncryptionRequired)
+        input.descriptors = [
+            CBMutableDescriptor(type: UUIDs.reportReference, value: NSData(data: Data([Self.reportID, 0x01]))),
+        ]
+
+        let output = CBMutableCharacteristic(
+            type: UUIDs.report, properties: [.read, .write, .writeWithoutResponse], value: nil,
+            permissions: [.readEncryptionRequired, .writeEncryptionRequired])
+        output.descriptors = [
+            CBMutableDescriptor(type: UUIDs.reportReference, value: NSData(data: Data([Self.reportID, 0x02]))),
+        ]
+
+        let bootInput = CBMutableCharacteristic(
+            type: UUIDs.bootKeyboardInput, properties: [.read, .notifyEncryptionRequired], value: nil,
+            permissions: .readEncryptionRequired)
+
+        let bootOutput = CBMutableCharacteristic(
+            type: UUIDs.bootKeyboardOutput, properties: [.read, .write, .writeWithoutResponse], value: nil,
+            permissions: [.readEncryptionRequired, .writeEncryptionRequired])
+
+        inputReportChar = input
+        bootInputChar = bootInput
+        service.characteristics = [protocolMode, hidInfo, controlPoint, reportMap,
+                                   input, output, bootInput, bootOutput]
+        return service
+    }
+
+    private func startAdvertising() {
+        guard let manager, !isAdvertising else { return }
+        manager.startAdvertising([
+            CBAdvertisementDataLocalNameKey: advertisedName,
+            CBAdvertisementDataServiceUUIDsKey: [UUIDs.hidServiceAdvertised],
+        ])
+    }
+
+    private func readValue(for characteristic: CBCharacteristic) -> Data? {
+        switch characteristic.uuid {
+        case UUIDs.reportMap: return Self.reportMap
+        case UUIDs.hidInformation: return Self.hidInformation
+        case UUIDs.protocolMode: return Data([0x01]) // Report Protocol
+        case UUIDs.report, UUIDs.bootKeyboardInput:
+            if characteristic === inputReportChar || characteristic === bootInputChar
+                || characteristic.properties.contains(.notifyEncryptionRequired) {
+                return lastReport
+            }
+            return Data([0x00]) // 출력 리포트(LED)
+        case UUIDs.bootKeyboardOutput: return Data([0x00])
+        default: return nil
+        }
+    }
+
+    private func notifyStatus() {
+        onStatusChange?()
+    }
+}
+
+// MARK: - CBPeripheralManagerDelegate
+
+extension BLEKeyboard: CBPeripheralManagerDelegate {
+    func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        bluetoothState = peripheral.state
+        Log.write("BLE: 상태 = \(peripheral.state.rawValue) (5=켜짐, 4=꺼짐, 3=권한 없음)")
+        switch peripheral.state {
+        case .poweredOn:
+            if !servicesAdded {
+                // 기기 정보 → HID 순서로 추가 (didAdd 콜백에서 이어서 진행)
+                peripheral.add(buildDeviceInfoService())
+            } else {
+                startAdvertising()
+            }
+        default:
+            isAdvertising = false
+            subscribers.removeAll()
+            queue.removeAll()
+        }
+        notifyStatus()
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+        if let error {
+            lastError = "서비스 추가 실패: \(error.localizedDescription)"
+            Log.write("BLE: \(lastError!) [\(service.uuid)]")
+            notifyStatus()
+            return
+        }
+        Log.write("BLE: 서비스 추가됨 \(service.uuid)")
+        if service.uuid == UUIDs.deviceInfoService {
+            peripheral.add(buildHIDService())
+        } else if service.uuid == UUIDs.hidService {
+            servicesAdded = true
+            startAdvertising()
+        }
+    }
+
+    func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
+        if let error {
+            isAdvertising = false
+            lastError = "광고 시작 실패: \(error.localizedDescription)"
+            Log.write("BLE: \(lastError!)")
+        } else {
+            isAdvertising = true
+            lastError = nil
+            Log.write("BLE: '\(advertisedName)' 이름으로 광고 중")
+        }
+        notifyStatus()
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral,
+                           didSubscribeTo characteristic: CBCharacteristic) {
+        Log.write("BLE: 구독 \(central.identifier) → \(characteristic.uuid)")
+        guard characteristic.uuid == UUIDs.report || characteristic.uuid == UUIDs.bootKeyboardInput else { return }
+        let wasConnected = isConnected
+        subscribers[central.identifier] = central
+        // 구독 직후 "아무 키도 안 눌림" 리포트를 한 번 보내야 일부 호스트가 멈추지 않는다.
+        lastReport = Self.emptyReport
+        queue.append(Self.emptyReport)
+        drain()
+        if !wasConnected { Log.write("BLE: 아이폰 연결됨") }
+        notifyStatus()
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral,
+                           didUnsubscribeFrom characteristic: CBCharacteristic) {
+        Log.write("BLE: 구독 해제 \(central.identifier) ← \(characteristic.uuid)")
+        if characteristic.uuid == UUIDs.report {
+            subscribers.removeValue(forKey: central.identifier)
+            if subscribers.isEmpty {
+                queue.removeAll()
+                Log.write("BLE: 아이폰 연결 끊김")
+            }
+            notifyStatus()
+        }
+    }
+
+    func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        drain()
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        guard let value = readValue(for: request.characteristic) else {
+            peripheral.respond(to: request, withResult: .attributeNotFound)
+            return
+        }
+        guard request.offset <= value.count else {
+            peripheral.respond(to: request, withResult: .invalidOffset)
+            return
+        }
+        request.value = value.subdata(in: request.offset ..< value.count)
+        peripheral.respond(to: request, withResult: .success)
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        for r in requests {
+            // LED 상태(Caps Lock 등)나 프로토콜 모드 변경. 키보드 동작에는 필요 없어서 기록만 한다.
+            let hex = (r.value ?? Data()).map { String(format: "%02X", $0) }.joined()
+            Log.write("BLE: 쓰기 \(r.characteristic.uuid) = \(hex)")
+        }
+        if let first = requests.first {
+            peripheral.respond(to: first, withResult: .success)
+        }
+    }
+}
