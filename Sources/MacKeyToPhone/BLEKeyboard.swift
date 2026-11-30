@@ -103,6 +103,22 @@ final class BLEKeyboard: NSObject {
     private var queue: [Data] = []
     private var lastReport = BLEKeyboard.emptyReport
 
+    // MARK: 재연결 문제 대응
+    //
+    // 이미 페어링된 아이폰은 다시 연결될 때 "알림 구독(CCCD)"을 새로 쓰지 않는다.
+    // (규격상 서버가 기억하고 있어야 하는 값이라서.) 그런데 앱이 재시작되면 맥 쪽은 그 구독을 잊는다.
+    // → 연결은 됐는데 구독이 없어서 키를 못 보내는 상태가 된다. 예전엔 다시 페어링해야 풀렸다.
+    // 해결: 아이폰이 접속한 흔적(읽기/쓰기)이 있는데 구독이 없으면, 임시 서비스를 추가/제거해서
+    // "서비스 구성이 바뀌었다(Service Changed)" 신호를 보낸다. 그러면 아이폰이 서비스를 다시 탐색하고 다시 구독한다.
+
+    /// 아이폰이 접속했지만 아직 구독하지 않은 상태 (읽기/쓰기 요청은 왔음)
+    private(set) var isLinkedWithoutSubscription = false
+    private var refreshService: CBMutableService?
+    private var refreshPending = false
+    private var refreshAttempts = 0
+    private static let refreshDelay: TimeInterval = 2.0
+    private static let maxAutoRefreshAttempts = 3
+
     init(advertisedName: String) {
         self.advertisedName = advertisedName
         super.init()
@@ -237,6 +253,52 @@ final class BLEKeyboard: NSObject {
         }
     }
 
+    /// 아이폰이 뭔가를 읽거나 썼을 때 호출. 구독이 없으면 잠시 뒤 서비스 새로고침을 건다.
+    private func noteCentralActivity(_ central: CBCentral) {
+        guard subscribers.isEmpty else { return }
+        if !isLinkedWithoutSubscription {
+            isLinkedWithoutSubscription = true
+            Log.write("BLE: 아이폰 접속 감지(\(central.identifier)) — 아직 구독 없음")
+            notifyStatus()
+        }
+        guard !refreshPending, refreshAttempts < Self.maxAutoRefreshAttempts else { return }
+        refreshPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.refreshDelay) { [weak self] in
+            guard let self else { return }
+            self.refreshPending = false
+            guard self.subscribers.isEmpty else { return }
+            self.refreshAttempts += 1
+            Log.write("BLE: 구독이 안 와서 서비스 새로고침 (자동 \(self.refreshAttempts)/\(Self.maxAutoRefreshAttempts))")
+            self.refreshGATT()
+        }
+    }
+
+    /// 임시 서비스를 추가/제거해서 아이폰이 서비스를 다시 탐색하게 만든다. 메뉴에서 수동으로도 부를 수 있다.
+    func refreshGATT() {
+        guard let manager, manager.state == .poweredOn, servicesAdded else { return }
+        if let service = refreshService {
+            manager.remove(service)
+            refreshService = nil
+            Log.write("BLE: 임시 서비스 제거 (Service Changed)")
+        } else {
+            let service = CBMutableService(type: CBUUID(nsuuid: UUID()), primary: true)
+            service.characteristics = [
+                CBMutableCharacteristic(type: CBUUID(nsuuid: UUID()), properties: .read,
+                                        value: Data([0]), permissions: .readable),
+            ]
+            refreshService = service
+            manager.add(service)
+            Log.write("BLE: 임시 서비스 추가 (Service Changed)")
+        }
+    }
+
+    /// 메뉴의 "연결 새로고침": 자동 시도 횟수 제한도 초기화한다.
+    func manualRefresh() {
+        refreshAttempts = 0
+        Log.write("BLE: 수동 새로고침")
+        refreshGATT()
+    }
+
     private func notifyStatus() {
         onStatusChange?()
     }
@@ -259,6 +321,8 @@ extension BLEKeyboard: CBPeripheralManagerDelegate {
         default:
             isAdvertising = false
             subscribers.removeAll()
+            isLinkedWithoutSubscription = false
+            refreshService = nil
             queue.removeAll()
         }
         notifyStatus()
@@ -299,6 +363,8 @@ extension BLEKeyboard: CBPeripheralManagerDelegate {
         guard characteristic.uuid == UUIDs.report || characteristic.uuid == UUIDs.bootKeyboardInput else { return }
         let wasConnected = isConnected
         subscribers[central.identifier] = central
+        isLinkedWithoutSubscription = false
+        refreshAttempts = 0
         // 구독 직후 "아무 키도 안 눌림" 리포트를 한 번 보내야 일부 호스트가 멈추지 않는다.
         lastReport = Self.emptyReport
         queue.append(Self.emptyReport)
@@ -314,6 +380,7 @@ extension BLEKeyboard: CBPeripheralManagerDelegate {
             subscribers.removeValue(forKey: central.identifier)
             if subscribers.isEmpty {
                 queue.removeAll()
+                isLinkedWithoutSubscription = false
                 Log.write("BLE: 아이폰 연결 끊김")
             }
             notifyStatus()
@@ -325,6 +392,7 @@ extension BLEKeyboard: CBPeripheralManagerDelegate {
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        noteCentralActivity(request.central)
         guard let value = readValue(for: request.characteristic) else {
             peripheral.respond(to: request, withResult: .attributeNotFound)
             return
@@ -338,6 +406,7 @@ extension BLEKeyboard: CBPeripheralManagerDelegate {
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        if let first = requests.first { noteCentralActivity(first.central) }
         for r in requests {
             // LED 상태(Caps Lock 등)나 프로토콜 모드 변경. 키보드 동작에는 필요 없어서 기록만 한다.
             let hex = (r.value ?? Data()).map { String(format: "%02X", $0) }.joined()

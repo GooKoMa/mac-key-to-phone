@@ -50,6 +50,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
+        let refresh = NSMenuItem(title: "연결 새로고침 (연결됐는데 입력이 안 될 때)", action: #selector(refreshConnection), keyEquivalent: "")
+        refresh.target = self
+        menu.addItem(refresh)
+
         let howTo = NSMenuItem(title: "아이폰 연결 방법…", action: #selector(showHowTo), keyEquivalent: "")
         howTo.target = self
         menu.addItem(howTo)
@@ -113,6 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch keyboard.bluetoothState {
         case .poweredOn:
             if keyboard.isConnected { bt = "아이폰: 연결됨 ✅" }
+            else if keyboard.isLinkedWithoutSubscription { bt = "아이폰: 접속됨, 키보드 준비 중… (안 되면 '연결 새로고침')" }
             else if keyboard.isAdvertising { bt = "아이폰: 연결 대기 중 (광고 중)" }
             else { bt = "블루투스: 준비 중…" }
         case .poweredOff: bt = "블루투스가 꺼져 있습니다"
@@ -157,7 +162,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         일본어로 가려면 Control+Space를 누릅니다.
         한/A로 안 바뀌면 이 메뉴의 'Caps Lock(한/A)을 ⌃Space로 보내기'를 켜 보세요.
 
-        연결이 계속 끊기면 아이폰과 맥 양쪽에서 이 기기를 '등록 해제'한 뒤 다시 페어링하세요.
+        연결은 됐는데 입력이 안 되면 메뉴의 '연결 새로고침'을 눌러 보세요.
+        그래도 안 되면 아이폰과 맥 양쪽에서 이 기기를 '등록 해제'한 뒤 다시 페어링하세요.
         """
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
@@ -168,6 +174,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    @objc private func refreshConnection() {
+        keyboard.manualRefresh()
     }
 
     @objc private func toggleCapsMode() {
