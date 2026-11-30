@@ -15,6 +15,17 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 
+# 앱 아이콘: 1024px PNG → 여러 크기 → .icns
+ICONSET="$DIST/AppIcon.iconset"
+mkdir -p "$ICONSET"
+for size in 16 32 128 256 512; do
+  sips -z $size $size Resources/icon/AppIcon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+  double=$((size * 2))
+  sips -z $double $double Resources/icon/AppIcon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+rm -rf "$ICONSET"
+
 # 개발자 인증서 없이 임시(ad-hoc) 서명. Apple Silicon은 서명이 없으면 실행이 안 된다.
 codesign --force --sign - --identifier local.mackeytophone "$APP"
 codesign --verify --verbose "$APP"

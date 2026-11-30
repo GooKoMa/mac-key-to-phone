@@ -1,79 +1,58 @@
 import AppKit
+import Combine
 import CoreBluetooth
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let keyboard = BLEKeyboard(advertisedName: "MacKeyToPhone")
     private lazy var keyTap = KeyTap(keyboard: keyboard)
+    private let state = AppState()
+    private let hud = HUD()
+    private let settings = SettingsWindowController()
 
     private var statusItem: NSStatusItem!
-    private let menu = NSMenu()
-    private let bluetoothLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let permissionLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let errorLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let capsLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private var toggleItem: NSMenuItem!
-    private var capsModeItem: NSMenuItem!
+    private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.trimIfLarge()
         Log.write("=== MacKeyToPhone 시작 ===")
 
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        buildMenu()
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
         statusItem.menu = menu
 
-        keyboard.onStatusChange = { [weak self] in self?.statusChanged() }
+        keyboard.onStatusChange = { [weak self] in self?.connectionChanged() }
         keyTap.onToggleRequested = { [weak self] in self?.toggleMode() }
-        keyTap.onPermissionGranted = { [weak self] in self?.refreshUI() }
+        keyTap.onPermissionGranted = { [weak self] in self?.refresh() }
+
+        keyTap.shortcut = state.shortcut
+        state.$shortcut
+            .sink { [weak self] in self?.keyTap.shortcut = $0 }
+            .store(in: &cancellables)
+        state.$isRecordingShortcut
+            .sink { [weak self] in self?.keyTap.suspendHotkey = $0 }
+            .store(in: &cancellables)
+
+        state.actions = AppState.Actions(
+            openAccessibility: { [weak self] in self?.openAccessibilitySettings() },
+            openInputMonitoring: { [weak self] in self?.openInputMonitoringSettings() },
+            refreshPermissions: { [weak self] in
+                self?.keyTap.retryHardwareCapsLock()
+                self?.refresh()
+            },
+            refreshConnection: { [weak self] in self?.keyboard.manualRefresh() },
+            openLog: { NSWorkspace.shared.open(Log.fileURL) }
+        )
 
         keyboard.start()
         keyTap.start()
-        refreshUI()
-    }
+        refresh()
 
-    private func buildMenu() {
-        menu.delegate = self
-        for line in [bluetoothLine, permissionLine, capsLine, errorLine] {
-            line.isEnabled = false
-            menu.addItem(line)
+        // 처음 실행이라 권한이 없으면 설정 창을 띄워서 무엇을 해야 하는지 보여준다
+        if !KeyTap.hasAccessibilityPermission(prompt: false) {
+            settings.show(state: state)
         }
-        menu.addItem(.separator())
-
-        toggleItem = NSMenuItem(title: "", action: #selector(toggleMode), keyEquivalent: "")
-        toggleItem.target = self
-        menu.addItem(toggleItem)
-
-        capsModeItem = NSMenuItem(title: "Caps Lock(한/A)을 ⌃Space로 보내기", action: #selector(toggleCapsMode), keyEquivalent: "")
-        capsModeItem.target = self
-        capsModeItem.toolTip = "아이폰에서 Caps Lock으로 한/영이 안 바뀔 때 켜세요. ⌃Space는 일본어 키보드까지 순서대로 돕니다."
-        menu.addItem(capsModeItem)
-
-        menu.addItem(.separator())
-
-        let refresh = NSMenuItem(title: "연결 새로고침 (연결됐는데 입력이 안 될 때)", action: #selector(refreshConnection), keyEquivalent: "")
-        refresh.target = self
-        menu.addItem(refresh)
-
-        let howTo = NSMenuItem(title: "아이폰 연결 방법…", action: #selector(showHowTo), keyEquivalent: "")
-        howTo.target = self
-        menu.addItem(howTo)
-
-        let permission = NSMenuItem(title: "손쉬운 사용 권한 설정 열기", action: #selector(openAccessibilitySettings), keyEquivalent: "")
-        permission.target = self
-        menu.addItem(permission)
-
-        let inputMonitoring = NSMenuItem(title: "입력 모니터링 권한 설정 열기", action: #selector(openInputMonitoringSettings), keyEquivalent: "")
-        inputMonitoring.target = self
-        menu.addItem(inputMonitoring)
-
-        let log = NSMenuItem(title: "로그 보기", action: #selector(openLog), keyEquivalent: "")
-        log.target = self
-        menu.addItem(log)
-
-        menu.addItem(.separator())
-        let quit = NSMenuItem(title: "종료", action: #selector(quit), keyEquivalent: "q")
-        quit.target = self
-        menu.addItem(quit)
     }
 
     // MARK: 모드 전환
@@ -82,91 +61,163 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if keyTap.isPhoneMode {
             keyTap.isPhoneMode = false
             Log.write("모드: 맥")
+            hud.show(symbol: "laptopcomputer", text: "맥으로 입력")
+        } else if !keyTap.isRunning {
+            Log.write("아이폰 모드 거부: 손쉬운 사용 권한 없음")
+            NSSound.beep()
+            settings.show(state: state)
+        } else if !keyboard.isConnected {
+            Log.write("아이폰 모드 거부: 아이폰 연결 안 됨")
+            NSSound.beep()
+            hud.show(symbol: "iphone.slash", text: "아이폰이 연결되지 않음")
         } else {
-            guard keyTap.isRunning else {
-                Log.write("폰 모드 거부: 손쉬운 사용 권한 없음")
-                NSSound.beep()
-                refreshUI()
-                return
-            }
-            guard keyboard.isConnected else {
-                Log.write("폰 모드 거부: 아이폰 연결 안 됨")
-                NSSound.beep()
-                refreshUI()
-                return
-            }
             keyTap.isPhoneMode = true
             Log.write("모드: 아이폰")
+            hud.show(symbol: "iphone", text: "아이폰으로 입력")
         }
-        refreshUI()
+        refresh()
     }
 
-    private func statusChanged() {
+    private func connectionChanged() {
         // 연결이 끊기면 맥 입력이 막힌 채로 남지 않게 자동으로 맥 모드로 돌아온다
         if !keyboard.isConnected && keyTap.isPhoneMode {
             keyTap.isPhoneMode = false
             Log.write("연결이 끊겨 맥 모드로 복귀")
+            hud.show(symbol: "iphone.slash", text: "연결 끊김 · 맥으로 입력")
         }
-        refreshUI()
+        refresh()
     }
 
-    private func refreshUI() {
-        statusItem.button?.title = keyTap.isPhoneMode ? "⌨︎→📱" : "⌨︎ 맥"
+    // MARK: 상태 반영
 
-        let bt: String
+    private func refresh() {
+        state.isPhoneMode = keyTap.isPhoneMode
+        state.accessibilityOK = keyTap.isRunning
+        state.inputMonitoringOK = keyTap.isHardwareCapsLockActive
+        state.link = currentLink()
+        updateStatusIcon()
+    }
+
+    private func currentLink() -> AppState.Link {
         switch keyboard.bluetoothState {
         case .poweredOn:
-            if keyboard.isConnected { bt = "아이폰: 연결됨 ✅" }
-            else if keyboard.isLinkedWithoutSubscription { bt = "아이폰: 접속됨, 키보드 준비 중… (안 되면 '연결 새로고침')" }
-            else if keyboard.isAdvertising { bt = "아이폰: 연결 대기 중 (광고 중)" }
-            else { bt = "블루투스: 준비 중…" }
-        case .poweredOff: bt = "블루투스가 꺼져 있습니다"
-        case .unauthorized: bt = "블루투스 권한이 없습니다 (시스템 설정 > 개인정보 보호)"
-        case .unsupported: bt = "이 맥은 BLE 주변기기 모드를 지원하지 않습니다"
-        default: bt = "블루투스: 확인 중…"
+            if keyboard.isConnected { return .connected }
+            if keyboard.isLinkedWithoutSubscription { return .linking }
+            return keyboard.isAdvertising ? .waiting : .starting
+        case .poweredOff: return .bluetoothOff
+        case .unauthorized: return .bluetoothUnauthorized
+        case .unsupported: return .unsupported
+        default: return .starting
         }
-        bluetoothLine.title = bt
+    }
 
-        permissionLine.title = keyTap.isRunning
-            ? "키보드 가로채기: 사용 가능 ✅"
-            : "키보드 가로채기: 손쉬운 사용 권한 필요 ⚠️"
+    private func updateStatusIcon() {
+        guard let button = statusItem.button else { return }
+        let name = keyTap.isPhoneMode ? "iphone.radiowaves.left.and.right" : "keyboard"
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: "MacKeyToPhone")
+            ?? NSImage(systemSymbolName: "keyboard", accessibilityDescription: "MacKeyToPhone")
+        image?.isTemplate = true
+        button.image = image
+        button.title = image == nil ? "⌨︎" : ""
+        // 아이폰이 연결 안 됐으면 흐리게
+        button.appearsDisabled = !keyTap.isPhoneMode && !keyboard.isConnected
+        button.toolTip = "MacKeyToPhone — \(state.linkTitle)"
+    }
 
-        capsLine.title = keyTap.isHardwareCapsLockActive
-            ? "한/A 키 감지: 정상 ✅"
-            : "한/A 키 감지: 입력 모니터링 권한 필요 (없으면 정확도 떨어짐) ⚠️"
-        capsModeItem.state = keyTap.capsLockSendsControlSpace ? .on : .off
+    // MARK: 메뉴
 
-        errorLine.title = keyboard.lastError ?? ""
-        errorLine.isHidden = keyboard.lastError == nil
+    private func rebuild(_ menu: NSMenu) {
+        menu.removeAllItems()
 
-        toggleItem.title = keyTap.isPhoneMode
-            ? "맥으로 입력하기  (\(KeyTap.toggleDescription))"
-            : "아이폰으로 입력하기  (\(KeyTap.toggleDescription))"
+        let status = NSMenuItem(title: state.linkTitle, action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        status.image = Self.symbol(linkSymbol, color: linkColor)
+        menu.addItem(status)
+
+        if !state.accessibilityOK {
+            menu.addItem(warningItem("손쉬운 사용 권한 필요", action: #selector(openAccessibilitySettings)))
+        }
+        if !state.inputMonitoringOK {
+            menu.addItem(warningItem("입력 모니터링 권한 필요 (한/A 정확도)", action: #selector(openInputMonitoringSettings)))
+        }
+
+        menu.addItem(.separator())
+
+        let toggle = NSMenuItem(title: keyTap.isPhoneMode ? "맥으로 입력하기" : "아이폰으로 입력하기",
+                                action: #selector(toggleMode), keyEquivalent: "")
+        toggle.target = self
+        toggle.image = Self.symbol(keyTap.isPhoneMode ? "laptopcomputer" : "iphone")
+        if let key = state.shortcut.menuKeyEquivalent {
+            toggle.keyEquivalent = key
+            toggle.keyEquivalentModifierMask = state.shortcut.menuModifierMask
+        } else {
+            toggle.title += "   \(state.shortcut.displayString)"
+        }
+        toggle.isEnabled = keyTap.isPhoneMode || keyboard.isConnected
+        menu.addItem(toggle)
+
+        if state.link == .linking || state.link == .waiting {
+            let refresh = NSMenuItem(title: "연결 새로고침", action: #selector(refreshConnection), keyEquivalent: "")
+            refresh.target = self
+            refresh.image = Self.symbol("arrow.clockwise")
+            menu.addItem(refresh)
+        }
+
+        menu.addItem(.separator())
+
+        let settingsItem = NSMenuItem(title: "설정…", action: #selector(openSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        settingsItem.image = Self.symbol("gearshape")
+        menu.addItem(settingsItem)
+
+        let quit = NSMenuItem(title: "MacKeyToPhone 종료", action: #selector(quit), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+    }
+
+    private func warningItem(_ title: String, action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.image = Self.symbol("exclamationmark.triangle.fill", color: .systemOrange)
+        return item
+    }
+
+    private var linkSymbol: String {
+        switch state.link {
+        case .connected: return "checkmark.circle.fill"
+        case .linking, .starting: return "ellipsis.circle.fill"
+        case .waiting: return "dot.radiowaves.left.and.right"
+        default: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var linkColor: NSColor? {
+        switch state.link {
+        case .connected: return .systemGreen
+        case .linking, .starting: return .systemOrange
+        case .waiting: return nil
+        default: return .systemRed
+        }
+    }
+
+    private static func symbol(_ name: String, color: NSColor? = nil) -> NSImage? {
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        guard let color else {
+            image.isTemplate = true
+            return image
+        }
+        return image.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color]))
     }
 
     // MARK: 메뉴 동작
 
-    @objc private func showHowTo() {
-        let alert = NSAlert()
-        alert.messageText = "아이폰 연결 방법"
-        alert.informativeText = """
-        1. 아이폰: 설정 > 블루투스 > '기타 기기'에서 이 맥(또는 MacKeyToPhone)을 눌러 페어링합니다.
-        2. 메뉴 막대에 '아이폰: 연결됨 ✅'이 보이면 \(KeyTap.toggleDescription)를 눌러 아이폰 입력으로 전환합니다.
-        3. 다시 \(KeyTap.toggleDescription)를 누르면 맥으로 돌아옵니다.
+    @objc private func refreshConnection() {
+        keyboard.manualRefresh()
+    }
 
-        한/영 전환 (이중언어 + 일본어 키보드 기준):
-        아이폰 설정 > 일반 > 키보드 > 하드웨어 키보드에서
-        · '한국어' 배열을 '두벌식'으로 둡니다.
-        · 'Caps Lock으로 언어 전환'을 켭니다.
-        그러면 맥의 한/A(Caps Lock)를 누를 때 아이폰도 한국어 ↔ 영어만 오갑니다(일본어는 건너뜀).
-        일본어로 가려면 Control+Space를 누릅니다.
-        한/A로 안 바뀌면 이 메뉴의 'Caps Lock(한/A)을 ⌃Space로 보내기'를 켜 보세요.
-
-        연결은 됐는데 입력이 안 되면 메뉴의 '연결 새로고침'을 눌러 보세요.
-        그래도 안 되면 아이폰과 맥 양쪽에서 이 기기를 '등록 해제'한 뒤 다시 페어링하세요.
-        """
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+    @objc private func openSettings() {
+        if keyTap.isPhoneMode { toggleMode() }
+        settings.show(state: state)
     }
 
     @objc private func openAccessibilitySettings() {
@@ -176,25 +227,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func refreshConnection() {
-        keyboard.manualRefresh()
-    }
-
-    @objc private func toggleCapsMode() {
-        keyTap.capsLockSendsControlSpace.toggle()
-        Log.write("Caps Lock 처리: \(keyTap.capsLockSendsControlSpace ? "⌃Space로 보내기" : "Caps Lock 그대로")")
-        refreshUI()
-    }
-
     @objc private func openInputMonitoringSettings() {
         CapsLockWatcher.requestPermission()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
             NSWorkspace.shared.open(url)
         }
-    }
-
-    @objc private func openLog() {
-        NSWorkspace.shared.open(Log.fileURL)
     }
 
     @objc private func quit() {
@@ -204,9 +241,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 extension AppDelegate: NSMenuDelegate {
-    /// 메뉴를 열 때마다 권한을 다시 확인한다 (설정에서 방금 허용했을 수 있음)
-    func menuWillOpen(_ menu: NSMenu) {
+    /// 메뉴를 열 때마다 권한·연결 상태를 다시 확인하고 메뉴를 새로 그린다
+    func menuNeedsUpdate(_ menu: NSMenu) {
         keyTap.retryHardwareCapsLock()
-        refreshUI()
+        refresh()
+        rebuild(menu)
     }
 }

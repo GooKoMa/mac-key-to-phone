@@ -8,9 +8,10 @@ import Foundation
 ///   수식 키(⌘⌥⌃⇧)는 맥에도 그대로 넘긴다. 맥 쪽 수식 키 상태가 꼬이지 않게 하려는 것이고,
 ///   글자 키가 막혀 있으니 맥에서 단축키가 실행되지는 않는다.
 final class KeyTap {
-    /// 전환 단축키: ⌃⌥I (Control + Option + I)
-    static let toggleKeyCode: Int64 = 0x22
-    static let toggleDescription = "⌃⌥I"
+    /// 전환 단축키 (설정 창에서 바꿀 수 있음)
+    var shortcut = Shortcut.load()
+    /// 설정 창에서 새 단축키를 기록하는 동안에는 기존 단축키도 그냥 통과시킨다
+    var suspendHotkey = false
 
     var isPhoneMode = false {
         didSet {
@@ -174,9 +175,7 @@ final class KeyTap {
 
         switch type {
         case .keyDown:
-            if keyCode == Self.toggleKeyCode,
-               flags.contains(.maskControl), flags.contains(.maskAlternate),
-               !flags.contains(.maskCommand) {
+            if !suspendHotkey, shortcut.matches(keyCode: keyCode, flags: flags) {
                 swallowKeyUp.insert(keyCode)
                 if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                     onToggleRequested?()
