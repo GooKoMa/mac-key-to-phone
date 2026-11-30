@@ -10,7 +10,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let bluetoothLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let permissionLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let errorLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let capsLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private var toggleItem: NSMenuItem!
+    private var capsModeItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.trimIfLarge()
@@ -30,7 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func buildMenu() {
-        for line in [bluetoothLine, permissionLine, errorLine] {
+        menu.delegate = self
+        for line in [bluetoothLine, permissionLine, capsLine, errorLine] {
             line.isEnabled = false
             menu.addItem(line)
         }
@@ -39,6 +42,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggleItem = NSMenuItem(title: "", action: #selector(toggleMode), keyEquivalent: "")
         toggleItem.target = self
         menu.addItem(toggleItem)
+
+        capsModeItem = NSMenuItem(title: "Caps Lock(한/A)을 ⌃Space로 보내기", action: #selector(toggleCapsMode), keyEquivalent: "")
+        capsModeItem.target = self
+        capsModeItem.toolTip = "아이폰에서 Caps Lock으로 한/영이 안 바뀔 때 켜세요. ⌃Space는 일본어 키보드까지 순서대로 돕니다."
+        menu.addItem(capsModeItem)
 
         menu.addItem(.separator())
 
@@ -49,6 +57,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let permission = NSMenuItem(title: "손쉬운 사용 권한 설정 열기", action: #selector(openAccessibilitySettings), keyEquivalent: "")
         permission.target = self
         menu.addItem(permission)
+
+        let inputMonitoring = NSMenuItem(title: "입력 모니터링 권한 설정 열기", action: #selector(openInputMonitoringSettings), keyEquivalent: "")
+        inputMonitoring.target = self
+        menu.addItem(inputMonitoring)
 
         let log = NSMenuItem(title: "로그 보기", action: #selector(openLog), keyEquivalent: "")
         log.target = self
@@ -114,6 +126,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ? "키보드 가로채기: 사용 가능 ✅"
             : "키보드 가로채기: 손쉬운 사용 권한 필요 ⚠️"
 
+        capsLine.title = keyTap.isHardwareCapsLockActive
+            ? "한/A 키 감지: 정상 ✅"
+            : "한/A 키 감지: 입력 모니터링 권한 필요 (없으면 정확도 떨어짐) ⚠️"
+        capsModeItem.state = keyTap.capsLockSendsControlSpace ? .on : .off
+
         errorLine.title = keyboard.lastError ?? ""
         errorLine.isHidden = keyboard.lastError == nil
 
@@ -132,9 +149,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         2. 메뉴 막대에 '아이폰: 연결됨 ✅'이 보이면 \(KeyTap.toggleDescription)를 눌러 아이폰 입력으로 전환합니다.
         3. 다시 \(KeyTap.toggleDescription)를 누르면 맥으로 돌아옵니다.
 
-        한글 입력:
-        아이폰 설정 > 일반 > 키보드 > 하드웨어 키보드에서 '한국어'를 '두벌식'으로 둡니다.
-        한/영 전환은 Control+Space, 또는 같은 화면의 'Caps Lock으로 라틴 문자 전환'을 켜고 Caps Lock을 씁니다.
+        한/영 전환 (이중언어 + 일본어 키보드 기준):
+        아이폰 설정 > 일반 > 키보드 > 하드웨어 키보드에서
+        · '한국어' 배열을 '두벌식'으로 둡니다.
+        · 'Caps Lock으로 언어 전환'을 켭니다.
+        그러면 맥의 한/A(Caps Lock)를 누를 때 아이폰도 한국어 ↔ 영어만 오갑니다(일본어는 건너뜀).
+        일본어로 가려면 Control+Space를 누릅니다.
+        한/A로 안 바뀌면 이 메뉴의 'Caps Lock(한/A)을 ⌃Space로 보내기'를 켜 보세요.
 
         연결이 계속 끊기면 아이폰과 맥 양쪽에서 이 기기를 '등록 해제'한 뒤 다시 페어링하세요.
         """
@@ -149,6 +170,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func toggleCapsMode() {
+        keyTap.capsLockSendsControlSpace.toggle()
+        Log.write("Caps Lock 처리: \(keyTap.capsLockSendsControlSpace ? "⌃Space로 보내기" : "Caps Lock 그대로")")
+        refreshUI()
+    }
+
+    @objc private func openInputMonitoringSettings() {
+        CapsLockWatcher.requestPermission()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     @objc private func openLog() {
         NSWorkspace.shared.open(Log.fileURL)
     }
@@ -156,5 +190,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func quit() {
         keyTap.isPhoneMode = false
         NSApp.terminate(nil)
+    }
+}
+
+extension AppDelegate: NSMenuDelegate {
+    /// 메뉴를 열 때마다 권한을 다시 확인한다 (설정에서 방금 허용했을 수 있음)
+    func menuWillOpen(_ menu: NSMenu) {
+        keyTap.retryHardwareCapsLock()
+        refreshUI()
     }
 }

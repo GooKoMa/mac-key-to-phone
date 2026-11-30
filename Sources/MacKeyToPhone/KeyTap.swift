@@ -24,6 +24,18 @@ final class KeyTap {
 
     var onToggleRequested: (() -> Void)?
 
+    /// Caps Lock 처리 방식 (메뉴에서 바꿀 수 있고 저장된다)
+    /// false: 아이폰에 Caps Lock 그대로 → 아이폰의 "Caps Lock으로 언어 전환"이 한국어 ↔ 라틴(영어)만 오감
+    /// true : 아이폰에 Control+Space → 추가된 키보드를 순서대로 돎 (일본어 키보드도 포함)
+    static let capsAsControlSpaceKey = "capsLockSendsControlSpace"
+    var capsLockSendsControlSpace: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.capsAsControlSpaceKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.capsAsControlSpaceKey) }
+    }
+
+    private let capsWatcher = CapsLockWatcher()
+    var isHardwareCapsLockActive: Bool { capsWatcher.isActive }
+
     private let keyboard: BLEKeyboard
     private var tapPort: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -37,6 +49,59 @@ final class KeyTap {
 
     init(keyboard: BLEKeyboard) {
         self.keyboard = keyboard
+        capsWatcher.onChange = { [weak self] pressed in
+            self?.capsLockHardware(pressed: pressed)
+        }
+    }
+
+    /// 입력 모니터링 권한이 생겼을 수 있으니 다시 시도 (메뉴를 열 때 등)
+    func retryHardwareCapsLock() {
+        capsWatcher.start()
+    }
+
+    // MARK: Caps Lock(한/A)
+
+    private static let capsLockUsage: UInt8 = 0x39
+    private static let spaceUsage: UInt8 = 0x2C
+
+    /// 하드웨어 수준에서 읽은 실제 눌림/뗌
+    private func capsLockHardware(pressed: Bool) {
+        guard isPhoneMode else { return }
+        if capsLockSendsControlSpace {
+            if pressed { sendControlSpace() }
+            return
+        }
+        if pressed {
+            if !self.pressed.contains(Self.capsLockUsage) { self.pressed.append(Self.capsLockUsage) }
+        } else {
+            self.pressed.removeAll { $0 == Self.capsLockUsage }
+        }
+        keyboard.send(modifiers: modifiers, keys: self.pressed)
+    }
+
+    /// 하드웨어 감시를 못 쓸 때: flagsChanged 한 번 = 짧게 눌렀다 뗀 것으로 보낸다
+    private func capsLockFallbackTap() {
+        if capsLockSendsControlSpace {
+            sendControlSpace()
+            return
+        }
+        keyboard.send(modifiers: modifiers, keys: pressed + [Self.capsLockUsage])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self else { return }
+            self.keyboard.send(modifiers: self.modifiers, keys: self.pressed)
+        }
+    }
+
+    private func sendControlSpace() {
+        keyboard.send(modifiers: modifiers | KeyMap.Modifier.leftControl, keys: pressed + [Self.spaceUsage])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self else { return }
+            self.keyboard.send(modifiers: self.modifiers | KeyMap.Modifier.leftControl, keys: self.pressed)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+                guard let self else { return }
+                self.keyboard.send(modifiers: self.modifiers, keys: self.pressed)
+            }
+        }
     }
 
     var isRunning: Bool { tapPort != nil }
@@ -48,6 +113,7 @@ final class KeyTap {
 
     /// 권한이 생길 때까지 2초마다 재시도한다.
     func start() {
+        capsWatcher.start()
         if tryCreateTap() { return }
         _ = Self.hasAccessibilityPermission(prompt: true)
         retryTimer?.invalidate()
@@ -145,13 +211,8 @@ final class KeyTap {
         case .flagsChanged:
             guard isPhoneMode else { return Unmanaged.passUnretained(event) }
             if keyCode == 0x39 {
-                // Caps Lock: 맥은 눌림/뗌을 따로 주지 않으므로 눌렀다 떼기를 한 번 보낸다.
-                // 아이폰 설정에서 "Caps Lock으로 라틴 문자 전환"을 켜면 한/영 전환 키로 쓸 수 있다.
-                keyboard.send(modifiers: modifiers, keys: pressed + [0x39])
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                    guard let self else { return }
-                    self.keyboard.send(modifiers: self.modifiers, keys: self.pressed)
-                }
+                // Caps Lock(한/A): 하드웨어 감시가 켜져 있으면 그쪽이 처리한다(중복 방지).
+                if !capsWatcher.isActive { capsLockFallbackTap() }
             } else {
                 modifiers = KeyMap.hidModifiers(fromRawFlags: flags.rawValue)
                 keyboard.send(modifiers: modifiers, keys: pressed)
