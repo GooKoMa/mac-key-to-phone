@@ -1,0 +1,47 @@
+name: Signing test (temporary)
+on:
+  push:
+    branches: [ci-sign-test]
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate throwaway test certificate (same commands as setup-signing.sh)
+        run: |
+          W="$RUNNER_TEMP/gen"; mkdir -p "$W"
+          printf '[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n[dn]\nCN = MacKeyToPhone Self-Signed\n[ext]\nbasicConstraints = critical, CA:false\nkeyUsage = critical, digitalSignature\nextendedKeyUsage = critical, codeSigning\n' > "$W/cert.cnf"
+          PW="$(uuidgen)"
+          /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout "$W/key.pem" -out "$W/cert.pem" -config "$W/cert.cnf"
+          /usr/bin/openssl pkcs12 -export -inkey "$W/key.pem" -in "$W/cert.pem" -name "MacKeyToPhone Self-Signed" -out "$W/cert.p12" -passout "pass:$PW" -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1
+          echo "MAC_CERT_P12=$(base64 -i "$W/cert.p12" | tr -d '\n')" >> "$GITHUB_ENV"
+          echo "MAC_CERT_PASSWORD=$PW" >> "$GITHUB_ENV"
+          /usr/bin/openssl version
+
+      - name: Import signing certificate
+        if: env.MAC_CERT_P12 != ''
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PW="$(uuidgen)"
+          echo "$MAC_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          # 자체 서명 인증서를 코드 서명용으로 신뢰하게 등록 (러너에서만)
+          /usr/bin/openssl pkcs12 -in "$RUNNER_TEMP/cert.p12" -clcerts -nokeys -passin env:MAC_CERT_PASSWORD -out "$RUNNER_TEMP/cert.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/cert.pem"
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/cert.pem"
+          security find-identity -p codesigning "$KEYCHAIN"
+          echo "SIGN_IDENTITY=MacKeyToPhone Self-Signed" >> "$GITHUB_ENV"
+
+      - name: Build .app
+        run: bash scripts/build-app.sh
+      - name: Verify signature
+        run: |
+          codesign -dvv dist/MacKeyToPhone.app 2>&1 | grep -E "Authority|Identifier|TeamIdentifier"
+          codesign -d -r- dist/MacKeyToPhone.app 2>&1 | grep designated
+          codesign --verify --strict --verbose=2 dist/MacKeyToPhone.app
+          ls -la dist/MacKeyToPhone.app/Contents/Resources/
