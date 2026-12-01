@@ -312,13 +312,16 @@ extension BLEKeyboard: CBPeripheralManagerDelegate {
         Log.write("BLE: 상태 = \(peripheral.state.rawValue) (5=켜짐, 4=꺼짐, 3=권한 없음)")
         switch peripheral.state {
         case .poweredOn:
-            if !servicesAdded {
-                // 기기 정보 → HID 순서로 추가 (didAdd 콜백에서 이어서 진행)
-                peripheral.add(buildDeviceInfoService())
-            } else {
-                startAdvertising()
-            }
+            // 블루투스가 (다시) 켜질 때마다 서비스를 처음부터 등록한다.
+            // Apple 문서: 꺼졌다 켜지면 로컬 GATT 데이터베이스가 지워지므로 서비스를 다시 추가해야 한다.
+            // 기기 정보 → HID 순서로 추가 (didAdd 콜백에서 이어서 진행)
+            peripheral.removeAllServices()
+            servicesAdded = false
+            peripheral.add(buildDeviceInfoService())
         default:
+            servicesAdded = false
+            inputReportChar = nil
+            bootInputChar = nil
             isAdvertising = false
             subscribers.removeAll()
             isLinkedWithoutSubscription = false
