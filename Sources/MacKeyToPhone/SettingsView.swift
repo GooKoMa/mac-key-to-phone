@@ -73,6 +73,18 @@ struct SettingsView: View {
                               ok: state.accessibilityOK, action: state.actions.openAccessibility)
                 PermissionRow(title: "입력 모니터링", detail: "한/A 키를 정확히 읽는 데 필요",
                               ok: state.inputMonitoringOK, action: state.actions.openInputMonitoring)
+                if !state.accessibilityOK || !state.inputMonitoringOK {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("이미 켜져 있는데 계속 ⚠️가 보이면")
+                            Text("업데이트로 앱 서명이 바뀌어 예전 기록이 남은 것입니다. 초기화한 뒤 시스템 설정에서 다시 켜 주세요.")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        Button("권한 초기화") { state.actions.resetPermissions() }
+                    }
+                }
             }
 
             Section("문제 해결") {
@@ -105,6 +117,9 @@ struct SettingsView: View {
                     Text(state.linkTitle).foregroundStyle(.secondary)
                 }
                 .font(.callout)
+                Text("아이폰 블루투스 목록 이름: \(state.macBluetoothName)")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
             }
             Spacer()
             Text(state.isPhoneMode ? "아이폰 입력 중" : "맥 입력 중")

@@ -14,6 +14,7 @@ final class CapsLockWatcher {
 
     private var manager: IOHIDManager?
     private var isDown = false
+    private var loggedMissingPermission = false
 
     static func requestPermission() {
         _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
@@ -23,12 +24,16 @@ final class CapsLockWatcher {
         IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
     }
 
+    /// requestIfNeeded: 권한이 없을 때 시스템 권한 요청을 띄울지. 주기적인 재확인에서는 false.
     @discardableResult
-    func start() -> Bool {
+    func start(requestIfNeeded: Bool) -> Bool {
         if isActive { return true }
         guard Self.hasPermission else {
-            Self.requestPermission()
-            Log.write("Caps Lock 감시: 입력 모니터링 권한 없음 → 대체 방식 사용")
+            if requestIfNeeded { Self.requestPermission() }
+            if !loggedMissingPermission {
+                loggedMissingPermission = true
+                Log.write("Caps Lock 감시: 입력 모니터링 권한 없음 → 대체 방식 사용")
+            }
             return false
         }
 

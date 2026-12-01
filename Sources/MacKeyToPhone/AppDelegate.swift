@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CoreBluetooth
+import IOBluetooth
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let keyboard = BLEKeyboard(advertisedName: "MacKeyToPhone")
@@ -42,8 +43,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.refresh()
             },
             refreshConnection: { [weak self] in self?.keyboard.manualRefresh() },
-            openLog: { NSWorkspace.shared.open(Log.fileURL) }
+            openLog: { NSWorkspace.shared.open(Log.fileURL) },
+            resetPermissions: { [weak self] in self?.resetPermissions() }
         )
+        state.macBluetoothName = Self.bluetoothName()
 
         keyboard.start()
         keyTap.start()
@@ -156,6 +159,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggle.isEnabled = keyTap.isPhoneMode || keyboard.isConnected
         menu.addItem(toggle)
 
+        if state.link == .waiting {
+            let hint = NSMenuItem(title: "아이폰 블루투스에서 '\(state.macBluetoothName)' 선택", action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            hint.image = Self.symbol("info.circle")
+            menu.addItem(hint)
+        }
+
         if state.link == .linking || state.link == .waiting {
             let refresh = NSMenuItem(title: "연결 새로고침", action: #selector(refreshConnection), keyEquivalent: "")
             refresh.target = self
@@ -232,6 +242,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    /// 아이폰 목록에 보이는 이름 = 맥의 블루투스 이름 (보통 컴퓨터 이름과 같다)
+    private static func bluetoothName() -> String {
+        if let name = IOBluetoothHostController.default()?.nameAsString(), !name.isEmpty { return name }
+        return Host.current().localizedName ?? "이 맥"
+    }
+
+    /// 업데이트 후 서명이 바뀌어 예전 권한 기록이 남아 있는 경우:
+    /// 이 앱의 권한 기록을 지우고 다시 요청한다. (설정에서 다시 켜야 함)
+    private func resetPermissions() {
+        keyTap.isPhoneMode = false
+        let bundleID = Bundle.main.bundleIdentifier ?? "local.mackeytophone"
+        for service in ["Accessibility", "ListenEvent"] {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            process.arguments = ["reset", service, bundleID]
+            do {
+                try process.run()
+                process.waitUntilExit()
+                Log.write("권한 초기화 \(service): 종료 코드 \(process.terminationStatus)")
+            } catch {
+                Log.write("권한 초기화 \(service) 실패: \(error.localizedDescription)")
+            }
+        }
+        _ = KeyTap.hasAccessibilityPermission(prompt: true)
+        CapsLockWatcher.requestPermission()
+        refresh()
     }
 
     @objc private func quit() {

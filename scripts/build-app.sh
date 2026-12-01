@@ -26,8 +26,13 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET"
 
-# 개발자 인증서 없이 임시(ad-hoc) 서명. Apple Silicon은 서명이 없으면 실행이 안 된다.
-codesign --force --sign - --identifier local.mackeytophone "$APP"
+# 서명. SIGN_IDENTITY가 있으면 그 인증서로(빌드마다 같은 서명 → macOS 권한이 유지됨),
+# 없으면 임시(ad-hoc) 서명(빌드마다 서명이 바뀌어 권한을 다시 켜야 함).
+# Apple Silicon은 서명이 없으면 실행이 안 된다.
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+echo "서명: $([ "$SIGN_IDENTITY" = "-" ] && echo "임시(ad-hoc)" || echo "$SIGN_IDENTITY")"
+codesign --force --sign "$SIGN_IDENTITY" --identifier local.mackeytophone "$APP"
+codesign -d -r- "$APP" 2>&1 | grep designated || true
 codesign --verify --verbose "$APP"
 lipo -info "$APP/Contents/MacOS/$APP_NAME"
 

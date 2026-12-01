@@ -57,7 +57,7 @@ final class KeyTap {
 
     /// 입력 모니터링 권한이 생겼을 수 있으니 다시 시도 (메뉴를 열 때 등)
     func retryHardwareCapsLock() {
-        capsWatcher.start()
+        capsWatcher.start(requestIfNeeded: false)
     }
 
     // MARK: Caps Lock(한/A)
@@ -114,7 +114,7 @@ final class KeyTap {
 
     /// 권한이 생길 때까지 2초마다 재시도한다.
     func start() {
-        capsWatcher.start()
+        capsWatcher.start(requestIfNeeded: true)
         if tryCreateTap() { return }
         _ = Self.hasAccessibilityPermission(prompt: true)
         retryTimer?.invalidate()
