@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settings = SettingsWindowController()
 
     private var statusItem: NSStatusItem!
+    private var wasConnected = false
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -82,12 +83,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func connectionChanged() {
-        // 연결이 끊기면 맥 입력이 막힌 채로 남지 않게 자동으로 맥 모드로 돌아온다
-        if !keyboard.isConnected && keyTap.isPhoneMode {
-            keyTap.isPhoneMode = false
-            Log.write("연결이 끊겨 맥 모드로 복귀")
-            hud.show(symbol: "iphone.slash", text: "연결 끊김 · 맥으로 입력")
+        let connected = keyboard.isConnected
+        if connected && !wasConnected {
+            // 연결된 순간: 단축키도 같이 알려준다
+            hud.show(symbol: "checkmark.circle", text: "아이폰 연결됨 · \(state.shortcut.displayString)")
+        } else if !connected && wasConnected {
+            if keyTap.isPhoneMode {
+                // 맥 입력이 막힌 채로 남지 않게 자동으로 맥 모드로 돌아온다
+                keyTap.isPhoneMode = false
+                Log.write("연결이 끊겨 맥 모드로 복귀")
+                hud.show(symbol: "iphone.slash", text: "연결 끊김 · 맥으로 입력")
+            } else {
+                hud.show(symbol: "iphone.slash", text: "아이폰 연결 끊김")
+            }
         }
+        wasConnected = connected
         refresh()
     }
 
