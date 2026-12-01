@@ -45,7 +45,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             refreshConnection: { [weak self] in self?.keyboard.manualRefresh() },
             openLog: { NSWorkspace.shared.open(Log.fileURL) },
-            resetPermissions: { [weak self] in self?.resetPermissions() }
+            resetPermissions: { [weak self] in self?.resetPermissions() },
+            relaunch: { [weak self] in self?.relaunch() }
         )
         state.macBluetoothName = Self.bluetoothName()
 
@@ -280,6 +281,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = KeyTap.hasAccessibilityPermission(prompt: true)
         CapsLockWatcher.requestPermission()
         refresh()
+    }
+
+    /// 입력 모니터링 권한은 앱을 다시 시작해야 적용된다
+    private func relaunch() {
+        Log.write("앱 다시 시작")
+        keyTap.isPhoneMode = false
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", Bundle.main.bundlePath]
+        try? process.run()
+        NSApp.terminate(nil)
     }
 
     @objc private func quit() {

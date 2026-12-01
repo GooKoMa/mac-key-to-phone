@@ -31,6 +31,7 @@ final class AppState: ObservableObject {
         var refreshConnection: () -> Void = {}
         var openLog: () -> Void = {}
         var resetPermissions: () -> Void = {}
+        var relaunch: () -> Void = {}
     }
 
     var actions = Actions()

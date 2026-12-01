@@ -71,13 +71,14 @@ struct SettingsView: View {
             Section("권한") {
                 PermissionRow(title: "손쉬운 사용", detail: "맥 키 입력을 가로채는 데 필요",
                               ok: state.accessibilityOK, action: state.actions.openAccessibility)
-                PermissionRow(title: "입력 모니터링", detail: "한/A 키를 정확히 읽는 데 필요",
-                              ok: state.inputMonitoringOK, action: state.actions.openInputMonitoring)
+                PermissionRow(title: "입력 모니터링", detail: "한/A 키를 정확히 읽는 데 필요 · 켠 뒤 앱을 다시 시작해야 적용",
+                              ok: state.inputMonitoringOK, action: state.actions.openInputMonitoring,
+                              relaunch: state.actions.relaunch)
                 if !state.accessibilityOK || !state.inputMonitoringOK {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("이미 켜져 있는데 계속 ⚠️가 보이면")
-                            Text("업데이트로 앱 서명이 바뀌어 예전 기록이 남은 것입니다. 초기화한 뒤 시스템 설정에서 다시 켜 주세요.")
+                            Text("업데이트로 앱 서명이 바뀌어 예전 기록이 남은 것입니다. 초기화 → 시스템 설정에서 다시 켜기 → '다시 시작' 순서로 해 주세요.")
                                 .font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -156,6 +157,7 @@ private struct PermissionRow: View {
     let detail: String
     let ok: Bool
     let action: () -> Void
+    var relaunch: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 10) {
@@ -169,6 +171,9 @@ private struct PermissionRow: View {
             Spacer()
             if !ok {
                 Button("설정 열기", action: action)
+                if let relaunch {
+                    Button("다시 시작", action: relaunch)
+                }
             }
         }
     }

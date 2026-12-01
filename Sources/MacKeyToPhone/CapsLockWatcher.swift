@@ -28,6 +28,9 @@ final class CapsLockWatcher {
     @discardableResult
     func start(requestIfNeeded: Bool) -> Bool {
         if isActive { return true }
+        if Self.hasPermission && loggedMissingPermission {
+            Log.write("Caps Lock 감시: 입력 모니터링 권한 확인됨, 시작 시도")
+        }
         guard Self.hasPermission else {
             if requestIfNeeded { Self.requestPermission() }
             if !loggedMissingPermission {
