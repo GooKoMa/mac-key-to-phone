@@ -25,6 +25,7 @@ struct SettingsView: View {
     @ObservedObject var state: AppState
     @AppStorage(KeyTap.capsAsControlSpaceKey) private var capsSendsControlSpace = false
     @AppStorage(HUD.enabledKey) private var showHUD = true
+    @AppStorage(AppDelegate.showPhoneKeyboardKey) private var showPhoneKeyboard = true
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
 
@@ -41,6 +42,7 @@ struct SettingsView: View {
                     ShortcutRecorder(state: state)
                 }
                 Toggle("전환할 때 화면에 표시", isOn: $showHUD)
+                Toggle("맥으로 전환할 때 아이폰 화면 키보드 띄우기", isOn: $showPhoneKeyboard)
                 Toggle("로그인할 때 자동으로 실행", isOn: Binding(
                     get: { launchAtLogin },
                     set: { setLaunchAtLogin($0) }
@@ -51,17 +53,18 @@ struct SettingsView: View {
             }
 
             Section {
-                Picker("한/A 키를 누르면", selection: $capsSendsControlSpace) {
-                    Text("한국어 ↔ 영어").tag(false)
+                Picker("맥에서 한/영을 바꾸면 아이폰은", selection: $capsSendsControlSpace) {
+                    Text("한국어 ↔ 영어 (Caps Lock)").tag(false)
                     Text("다음 키보드로 (⌃Space)").tag(true)
                 }
             } header: {
                 Text("한/영 전환")
             } footer: {
                 Text("""
-                아이폰의 '이중 언어' 자동 감지는 화면 키보드 전용이라 외장 키보드에서는 동작하지 않습니다. \
-                영어를 치려면 아이폰 설정 > 일반 > 키보드 > 키보드에 '영어'를 추가하고, \
-                하드웨어 키보드 설정에서 'Caps Lock으로 언어 전환'을 켜 두세요.
+                맥에서 한/영을 바꾸면(한/A 등) 아이폰도 같이 바뀝니다. 별도 권한은 필요 없습니다. \
+                아이폰 설정 > 일반 > 키보드 > 하드웨어 키보드에서 'Caps Lock으로 언어 전환'을 켜 두세요. \
+                이중언어 키보드는 그대로 두면 됩니다(영어 키보드 추가 불필요). \
+                맥과 아이폰 언어가 엇갈리면, 맥 입력으로 돌아가 맥 쪽 언어만 바꾼 뒤 다시 전환하세요.
                 """)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -71,14 +74,11 @@ struct SettingsView: View {
             Section("권한") {
                 PermissionRow(title: "손쉬운 사용", detail: "맥 키 입력을 가로채는 데 필요",
                               ok: state.accessibilityOK, action: state.actions.openAccessibility)
-                PermissionRow(title: "입력 모니터링", detail: "한/A 키를 정확히 읽는 데 필요 · 켠 뒤 앱을 다시 시작해야 적용",
-                              ok: state.inputMonitoringOK, action: state.actions.openInputMonitoring,
-                              relaunch: state.actions.relaunch)
-                if !state.accessibilityOK || !state.inputMonitoringOK {
+                if !state.accessibilityOK {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("이미 켜져 있는데 계속 ⚠️가 보이면")
-                            Text("업데이트로 앱 서명이 바뀌어 예전 기록이 남은 것입니다. 초기화 → 시스템 설정에서 다시 켜기 → '다시 시작' 순서로 해 주세요.")
+                            Text("업데이트로 앱 서명이 바뀌어 예전 기록이 남은 것입니다. 초기화한 뒤 시스템 설정에서 다시 켜 주세요.")
                                 .font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -157,7 +157,6 @@ private struct PermissionRow: View {
     let detail: String
     let ok: Bool
     let action: () -> Void
-    var relaunch: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 10) {
@@ -171,9 +170,6 @@ private struct PermissionRow: View {
             Spacer()
             if !ok {
                 Button("설정 열기", action: action)
-                if let relaunch {
-                    Button("다시 시작", action: relaunch)
-                }
             }
         }
     }

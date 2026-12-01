@@ -35,6 +35,9 @@ final class BLEKeyboard: NSObject {
     // MARK: HID 값
 
     static let reportID: UInt8 = 1
+    /// 소비자 기기 리포트(Eject 등). Eject = 아이폰 화면 키보드 보이기/숨기기
+    static let consumerReportID: UInt8 = 2
+    static let consumerEject: UInt16 = 0x00B8
 
     /// 표준 키보드 리포트: [수식키, 예약, 키1..키6] = 8바이트, LED 출력 1바이트.
     /// 키 사용 코드 범위를 0x00–0xFF로 열어 LANG1(한/영, 0x90) 같은 키도 보낼 수 있게 했다.
@@ -72,6 +75,20 @@ final class BLEKeyboard: NSObject {
         0x2A, 0xFF, 0x00, //   Usage Maximum (255)
         0x81, 0x00,       //   Input (Data, Array) — 동시에 눌린 키 최대 6개
         0xC0,             // End Collection
+
+        // 소비자 기기 컨트롤 (Report ID 2): 16비트 사용 코드 1개. Eject(0xB8)로 아이폰 화면 키보드를 토글한다.
+        0x05, 0x0C,       // Usage Page (Consumer)
+        0x09, 0x01,       // Usage (Consumer Control)
+        0xA1, 0x01,       // Collection (Application)
+        0x85, consumerReportID, //   Report ID (2)
+        0x15, 0x00,       //   Logical Minimum (0)
+        0x26, 0xFF, 0x03, //   Logical Maximum (1023)
+        0x19, 0x00,       //   Usage Minimum (0)
+        0x2A, 0xFF, 0x03, //   Usage Maximum (1023)
+        0x75, 0x10,       //   Report Size (16)
+        0x95, 0x01,       //   Report Count (1)
+        0x81, 0x00,       //   Input (Data, Array)
+        0xC0,             // End Collection
     ])
 
     /// bcdHID 1.11, 국가 코드 0, 플래그 0x02(Normally Connectable)
@@ -94,13 +111,18 @@ final class BLEKeyboard: NSObject {
 
     private var manager: CBPeripheralManager?
     private var inputReportChar: CBMutableCharacteristic?
+    private var consumerReportChar: CBMutableCharacteristic?
     private var bootInputChar: CBMutableCharacteristic?
     private var servicesAdded = false
 
     /// 구독 중인 호스트(아이폰). 키: central.identifier
     private var subscribers: [UUID: CBCentral] = [:]
     /// 전송 대기열. 키보드는 한 번이라도 빠지면 키가 눌린 채로 남을 수 있어서 버리지 않고 순서대로 보낸다.
-    private var queue: [Data] = []
+    private enum Outgoing {
+        case keyboard(Data)
+        case consumer(Data)
+    }
+    private var queue: [Outgoing] = []
     private var lastReport = BLEKeyboard.emptyReport
 
     // MARK: 재연결 문제 대응
@@ -140,26 +162,43 @@ final class BLEKeyboard: NSObject {
         let data = Data(bytes)
         guard data != lastReport else { return }
         lastReport = data
-        enqueue(data)
+        enqueue(.keyboard(data))
+    }
+
+    /// 소비자 기기 키를 한 번 눌렀다 뗀다 (예: Eject → 아이폰 화면 키보드 토글)
+    func tapConsumer(_ usage: UInt16) {
+        guard isConnected else { return }
+        enqueue(.consumer(Data([UInt8(usage & 0xFF), UInt8(usage >> 8)])))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            self?.enqueue(.consumer(Data([0, 0])))
+        }
     }
 
     func releaseAll() {
         send(modifiers: 0, keys: [])
     }
 
-    private func enqueue(_ data: Data) {
+    private func enqueue(_ item: Outgoing) {
         guard isConnected else { return }
-        queue.append(data)
+        queue.append(item)
         drain()
     }
 
     private func drain() {
         guard let manager, let reportChar = inputReportChar else { return }
         while let next = queue.first {
-            let ok = manager.updateValue(next, for: reportChar, onSubscribedCentrals: nil)
-            if !ok { return } // peripheralManagerIsReady(toUpdateSubscribers:)에서 다시 시도
-            if let boot = bootInputChar {
-                _ = manager.updateValue(next, for: boot, onSubscribedCentrals: nil)
+            switch next {
+            case .keyboard(let data):
+                let ok = manager.updateValue(data, for: reportChar, onSubscribedCentrals: nil)
+                if !ok { return } // peripheralManagerIsReady(toUpdateSubscribers:)에서 다시 시도
+                if let boot = bootInputChar {
+                    _ = manager.updateValue(data, for: boot, onSubscribedCentrals: nil)
+                }
+            case .consumer(let data):
+                if let consumer = consumerReportChar {
+                    let ok = manager.updateValue(data, for: consumer, onSubscribedCentrals: nil)
+                    if !ok { return }
+                }
             }
             queue.removeFirst()
         }
@@ -214,6 +253,13 @@ final class BLEKeyboard: NSObject {
             CBMutableDescriptor(type: UUIDs.reportReference, value: NSData(data: Data([Self.reportID, 0x02]))),
         ]
 
+        let consumer = CBMutableCharacteristic(
+            type: UUIDs.report, properties: [.read, .notifyEncryptionRequired], value: nil,
+            permissions: .readEncryptionRequired)
+        consumer.descriptors = [
+            CBMutableDescriptor(type: UUIDs.reportReference, value: NSData(data: Data([Self.consumerReportID, 0x01]))),
+        ]
+
         let bootInput = CBMutableCharacteristic(
             type: UUIDs.bootKeyboardInput, properties: [.read, .notifyEncryptionRequired], value: nil,
             permissions: .readEncryptionRequired)
@@ -223,9 +269,10 @@ final class BLEKeyboard: NSObject {
             permissions: [.readEncryptionRequired, .writeEncryptionRequired])
 
         inputReportChar = input
+        consumerReportChar = consumer
         bootInputChar = bootInput
         service.characteristics = [protocolMode, hidInfo, controlPoint, reportMap,
-                                   input, output, bootInput, bootOutput]
+                                   input, output, consumer, bootInput, bootOutput]
         return service
     }
 
@@ -243,6 +290,7 @@ final class BLEKeyboard: NSObject {
         case UUIDs.hidInformation: return Self.hidInformation
         case UUIDs.protocolMode: return Data([0x01]) // Report Protocol
         case UUIDs.report, UUIDs.bootKeyboardInput:
+            if characteristic === consumerReportChar { return Data([0, 0]) }
             if characteristic === inputReportChar || characteristic === bootInputChar
                 || characteristic.properties.contains(.notifyEncryptionRequired) {
                 return lastReport
@@ -321,6 +369,7 @@ extension BLEKeyboard: CBPeripheralManagerDelegate {
         default:
             servicesAdded = false
             inputReportChar = nil
+            consumerReportChar = nil
             bootInputChar = nil
             isAdvertising = false
             subscribers.removeAll()
@@ -370,7 +419,7 @@ extension BLEKeyboard: CBPeripheralManagerDelegate {
         refreshAttempts = 0
         // 구독 직후 "아무 키도 안 눌림" 리포트를 한 번 보내야 일부 호스트가 멈추지 않는다.
         lastReport = Self.emptyReport
-        queue.append(Self.emptyReport)
+        queue.append(.keyboard(Self.emptyReport))
         drain()
         if !wasConnected { Log.write("BLE: 아이폰 연결됨") }
         notifyStatus()
@@ -379,7 +428,9 @@ extension BLEKeyboard: CBPeripheralManagerDelegate {
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral,
                            didUnsubscribeFrom characteristic: CBCharacteristic) {
         Log.write("BLE: 구독 해제 \(central.identifier) ← \(characteristic.uuid)")
-        if characteristic.uuid == UUIDs.report {
+        // 키보드 리포트 구독이 풀릴 때만 연결이 끊긴 것으로 본다 (소비자 리포트도 같은 UUID라 객체로 구분)
+        if characteristic === inputReportChar
+            || (characteristic.uuid == UUIDs.report && characteristic !== consumerReportChar) {
             subscribers.removeValue(forKey: central.identifier)
             if subscribers.isEmpty {
                 queue.removeAll()

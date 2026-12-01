@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem!
     private var wasConnected = false
+    static let showPhoneKeyboardKey = "showPhoneKeyboardOnMacMode"
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -38,15 +39,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         state.actions = AppState.Actions(
             openAccessibility: { [weak self] in self?.openAccessibilitySettings() },
-            openInputMonitoring: { [weak self] in self?.openInputMonitoringSettings() },
-            refreshPermissions: { [weak self] in
-                self?.keyTap.retryHardwareCapsLock()
-                self?.refresh()
-            },
+            refreshPermissions: { [weak self] in self?.refresh() },
             refreshConnection: { [weak self] in self?.keyboard.manualRefresh() },
             openLog: { NSWorkspace.shared.open(Log.fileURL) },
-            resetPermissions: { [weak self] in self?.resetPermissions() },
-            relaunch: { [weak self] in self?.relaunch() }
+            resetPermissions: { [weak self] in self?.resetPermissions() }
         )
         state.macBluetoothName = Self.bluetoothName()
 
@@ -66,6 +62,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if keyTap.isPhoneMode {
             keyTap.isPhoneMode = false
             Log.write("모드: 맥")
+            // 외장 키보드가 연결돼 있으면 아이폰은 화면 키보드를 숨긴다. Eject 키로 다시 띄운다.
+            if UserDefaults.standard.object(forKey: Self.showPhoneKeyboardKey) as? Bool ?? true {
+                keyboard.tapConsumer(BLEKeyboard.consumerEject)
+            }
             hud.show(symbol: "laptopcomputer", text: "맥으로 입력")
         } else if !keyTap.isRunning {
             Log.write("아이폰 모드 거부: 손쉬운 사용 권한 없음")
@@ -107,7 +107,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refresh() {
         state.isPhoneMode = keyTap.isPhoneMode
         state.accessibilityOK = keyTap.isRunning
-        state.inputMonitoringOK = keyTap.isHardwareCapsLockActive
         state.link = currentLink()
         updateStatusIcon()
     }
@@ -150,9 +149,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if !state.accessibilityOK {
             menu.addItem(warningItem("손쉬운 사용 권한 필요", action: #selector(openAccessibilitySettings)))
-        }
-        if !state.inputMonitoringOK {
-            menu.addItem(warningItem("입력 모니터링 권한 필요 (한/A 정확도)", action: #selector(openInputMonitoringSettings)))
         }
 
         menu.addItem(.separator())
@@ -248,13 +244,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func openInputMonitoringSettings() {
-        CapsLockWatcher.requestPermission()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
     /// 아이폰 목록에 보이는 이름 = 맥의 블루투스 이름 (보통 컴퓨터 이름과 같다)
     private static func bluetoothName() -> String {
         if let name = IOBluetoothHostController.default()?.nameAsString(), !name.isEmpty { return name }
@@ -266,7 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func resetPermissions() {
         keyTap.isPhoneMode = false
         let bundleID = Bundle.main.bundleIdentifier ?? "local.mackeytophone"
-        for service in ["Accessibility", "ListenEvent"] {
+        for service in ["Accessibility"] {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
             process.arguments = ["reset", service, bundleID]
@@ -279,19 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         _ = KeyTap.hasAccessibilityPermission(prompt: true)
-        CapsLockWatcher.requestPermission()
         refresh()
-    }
-
-    /// 입력 모니터링 권한은 앱을 다시 시작해야 적용된다
-    private func relaunch() {
-        Log.write("앱 다시 시작")
-        keyTap.isPhoneMode = false
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", Bundle.main.bundlePath]
-        try? process.run()
-        NSApp.terminate(nil)
     }
 
     @objc private func quit() {
@@ -303,7 +280,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 extension AppDelegate: NSMenuDelegate {
     /// 메뉴를 열 때마다 권한·연결 상태를 다시 확인하고 메뉴를 새로 그린다
     func menuNeedsUpdate(_ menu: NSMenu) {
-        keyTap.retryHardwareCapsLock()
         refresh()
         rebuild(menu)
     }

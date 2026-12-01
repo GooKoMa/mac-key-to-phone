@@ -25,17 +25,14 @@ final class KeyTap {
 
     var onToggleRequested: (() -> Void)?
 
-    /// Caps Lock 처리 방식 (메뉴에서 바꿀 수 있고 저장된다)
-    /// false: 아이폰에 Caps Lock 그대로 → 아이폰의 "Caps Lock으로 언어 전환"이 한국어 ↔ 라틴(영어)만 오감
-    /// true : 아이폰에 Control+Space → 추가된 키보드를 순서대로 돎 (일본어 키보드도 포함)
+    /// 한/영 전환을 아이폰에 보내는 방식 (설정 창에서 바꿀 수 있고 저장된다)
+    /// false: Caps Lock → 아이폰의 "Caps Lock으로 언어 전환"이 한국어 ↔ 라틴(영어)만 오감
+    /// true : Control+Space → 추가된 키보드를 순서대로 돎 (일본어 키보드도 포함)
     static let capsAsControlSpaceKey = "capsLockSendsControlSpace"
     var capsLockSendsControlSpace: Bool {
         get { UserDefaults.standard.bool(forKey: Self.capsAsControlSpaceKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.capsAsControlSpaceKey) }
     }
-
-    private let capsWatcher = CapsLockWatcher()
-    var isHardwareCapsLockActive: Bool { capsWatcher.isActive }
 
     private let keyboard: BLEKeyboard
     private var tapPort: CFMachPort?
@@ -48,44 +45,33 @@ final class KeyTap {
     /// 전환 단축키의 keyUp도 먹어야 해서 기억해 둔다
     private var swallowKeyUp: Set<Int64> = []
 
+    /// 한/영 전환 감지: 한/A 키를 직접 읽지 않고 "맥의 입력 소스가 바뀌었는지"를 본다.
+    /// 그래서 한/A, ⌃Space, Karabiner로 바꾼 키 등 맥에서 한/영을 바꾸는 어떤 방법이든 그대로 따라간다.
+    /// 별도 권한(입력 모니터링)도 필요 없다.
+    private let inputSource = InputSourceWatcher()
+
     init(keyboard: BLEKeyboard) {
         self.keyboard = keyboard
-        capsWatcher.onChange = { [weak self] pressed in
-            self?.capsLockHardware(pressed: pressed)
-        }
+        inputSource.onChange = { [weak self] in self?.macInputSourceChanged() }
+        inputSource.start()
     }
 
-    /// 입력 모니터링 권한이 생겼을 수 있으니 다시 시도 (메뉴를 열 때 등)
-    func retryHardwareCapsLock() {
-        capsWatcher.start(requestIfNeeded: false)
-    }
-
-    // MARK: Caps Lock(한/A)
+    // MARK: 한/영 전환
 
     private static let capsLockUsage: UInt8 = 0x39
     private static let spaceUsage: UInt8 = 0x2C
 
-    /// 하드웨어 수준에서 읽은 실제 눌림/뗌
-    private func capsLockHardware(pressed: Bool) {
+    private func macInputSourceChanged() {
         guard isPhoneMode else { return }
         if capsLockSendsControlSpace {
-            if pressed { sendControlSpace() }
-            return
-        }
-        if pressed {
-            if !self.pressed.contains(Self.capsLockUsage) { self.pressed.append(Self.capsLockUsage) }
+            sendControlSpace()
         } else {
-            self.pressed.removeAll { $0 == Self.capsLockUsage }
+            sendCapsLockTap()
         }
-        keyboard.send(modifiers: modifiers, keys: self.pressed)
     }
 
-    /// 하드웨어 감시를 못 쓸 때: flagsChanged 한 번 = 짧게 눌렀다 뗀 것으로 보낸다
-    private func capsLockFallbackTap() {
-        if capsLockSendsControlSpace {
-            sendControlSpace()
-            return
-        }
+    /// 짧게 눌렀다 떼기 (길게 누르면 아이폰이 Caps Lock으로 처리하므로 짧게)
+    private func sendCapsLockTap() {
         keyboard.send(modifiers: modifiers, keys: pressed + [Self.capsLockUsage])
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self else { return }
@@ -114,7 +100,6 @@ final class KeyTap {
 
     /// 권한이 생길 때까지 2초마다 재시도한다.
     func start() {
-        capsWatcher.start(requestIfNeeded: true)
         if tryCreateTap() { return }
         _ = Self.hasAccessibilityPermission(prompt: true)
         retryTimer?.invalidate()
@@ -209,10 +194,9 @@ final class KeyTap {
 
         case .flagsChanged:
             guard isPhoneMode else { return Unmanaged.passUnretained(event) }
-            if keyCode == 0x39 {
-                // Caps Lock(한/A): 하드웨어 감시가 켜져 있으면 그쪽이 처리한다(중복 방지).
-                if !capsWatcher.isActive { capsLockFallbackTap() }
-            } else {
+            // Caps Lock(한/A)은 아이폰에 직접 보내지 않는다. 맥으로 넘겨서 맥의 입력 소스가 바뀌면
+            // InputSourceWatcher가 그걸 보고 아이폰에도 전환 키를 보낸다(중복 전환 방지).
+            if keyCode != 0x39 {
                 modifiers = KeyMap.hidModifiers(fromRawFlags: flags.rawValue)
                 keyboard.send(modifiers: modifiers, keys: pressed)
             }

@@ -16,7 +16,6 @@ final class AppState: ObservableObject {
     @Published var isPhoneMode = false
     @Published var link: Link = .starting
     @Published var accessibilityOK = false
-    @Published var inputMonitoringOK = false
     @Published var isRecordingShortcut = false
     /// 아이폰 블루투스 목록에 보이는 이 맥의 이름
     @Published var macBluetoothName = "이 맥"
@@ -26,12 +25,10 @@ final class AppState: ObservableObject {
 
     struct Actions {
         var openAccessibility: () -> Void = {}
-        var openInputMonitoring: () -> Void = {}
         var refreshPermissions: () -> Void = {}
         var refreshConnection: () -> Void = {}
         var openLog: () -> Void = {}
         var resetPermissions: () -> Void = {}
-        var relaunch: () -> Void = {}
     }
 
     var actions = Actions()
